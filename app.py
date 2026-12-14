@@ -77,9 +77,9 @@ def AdminPage():
 		password = request.form['password']
 		db_user = Admin.query.filter_by(username=username).first()
 		if db_user is None:
-			return make_response("Invalid Username!", 400)
+			return make_response("Invalid Username or Password!", 400)
 		if not bcrypt.check_password_hash(db_user.password, password):
-			return make_response("Invalid Password!", 400)
+			return make_response("Invalid Username or Password!", 400)
 		login_user(db_user)
 		return redirect("/admin")
 
