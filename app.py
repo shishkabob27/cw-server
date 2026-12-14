@@ -154,9 +154,34 @@ class Player(db.Model):
 	tournament_losses = db.Column(db.String(16), nullable=False, default="0")
 	tournament_outcome = db.Column(db.String(1024), nullable=False, default="[]")
 	token_hash = db.Column(db.String(64), nullable=True, index=True)
- 
+	display_name = db.Column(db.String(32), nullable=True)
+
+	def shown_name(self):
+		return self.display_name or self.username
+
 	def as_dict(self):
 		return {c.name: getattr(self, c.name) for c in self.__table__.columns}
+
+class AuthToken(db.Model):
+	token_hash = db.Column(db.String(64), primary_key=True)
+	username = db.Column(db.String(80), nullable=False, index=True)
+	created = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+#Version of each player's cloud save
+class SaveVersion(db.Model):
+	username = db.Column(db.String(80), primary_key=True)
+	rev = db.Column(db.Integer, nullable=False, default=0)
+	device_hash = db.Column(db.String(32), nullable=False, default="")
+
+	def etag(self):
+		#The game splits this on '-' and compares the second part with md5(its device id)
+		return f"{self.rev}-{self.device_hash}"
+
+#code for signing in to an existing account on another device
+class TransferCode(db.Model):
+	code_hash = db.Column(db.String(64), primary_key=True)
+	username = db.Column(db.String(80), nullable=False, unique=True)
+	expires = db.Column(db.DateTime, nullable=False)
 
 @app.route("/")
 def Index():
@@ -174,9 +199,8 @@ def HashToken(token):
 	return hashlib.sha256(token.encode('utf-8')).hexdigest()
 
 def IssueToken(player):
-	#Only the hash is stored; issuing a new token signs out other devices
 	token = secrets.token_urlsafe(32)
-	player.token_hash = HashToken(token)
+	db.session.add(AuthToken(token_hash=HashToken(token), username=player.username))
 	db.session.commit()
 	return token
 
@@ -188,7 +212,12 @@ def CurrentPlayer():
 	token = header[len("Bearer "):].strip()
 	if not token:
 		abort(401)
-	player = Player.query.filter_by(token_hash=HashToken(token)).first()
+	token_hash = HashToken(token)
+	row = db.session.get(AuthToken, token_hash)
+	if row is not None:
+		player = db.session.get(Player, row.username)
+	else:
+		player = Player.query.filter_by(token_hash=token_hash).first()
 	if player is None:
 		abort(401)
 	return player
@@ -238,6 +267,41 @@ def AccountMe():
 	player = CurrentPlayer()
 	return jsonify({"success": True, "username": player.username})
 
+TRANSFER_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789" #no 0/O or 1/I
+TRANSFER_CODE_MINUTES = 15
+
+def NormalizeTransferCode(code):
+	return "".join(c for c in code.upper() if c in TRANSFER_CODE_ALPHABET)
+
+#Old device: get a code to type into the new device
+@app.route("/account/transfer_code", methods=['POST'])
+def AccountTransferCode():
+	player = CurrentPlayer()
+	code = "".join(secrets.choice(TRANSFER_CODE_ALPHABET) for _ in range(8))
+	TransferCode.query.filter_by(username=player.username).delete()
+	expires = datetime.utcnow() + timedelta(minutes=TRANSFER_CODE_MINUTES)
+	db.session.add(TransferCode(code_hash=HashToken(code), username=player.username, expires=expires))
+	db.session.commit()
+	return jsonify({"success": True, "code": f"{code[:4]}-{code[4:]}", "expires_in": TRANSFER_CODE_MINUTES * 60})
+
+#New device: swap the code for a token on that account. Each code works once.
+@app.route("/account/redeem", methods=['POST'])
+def AccountRedeem():
+	code = NormalizeTransferCode(request.form.get("code", ""))
+	row = db.session.get(TransferCode, HashToken(code)) if len(code) == 8 else None
+	if row is None or row.expires < datetime.utcnow():
+		if row is not None:
+			db.session.delete(row)
+			db.session.commit()
+		Log("player", f"Bad transfer code from {request.remote_addr}")
+		return jsonify({"success": False, "message": "That code is wrong or has expired."})
+	player = db.session.get(Player, row.username)
+	db.session.delete(row)
+	db.session.commit()
+	token = IssueToken(player)
+	Log("player", "Transferred account to a new device: " + player.username)
+	return jsonify({"success": True, "username": player.username, "token": token})
+
 def InvalidUsername(username):
 	username = username.lower()
 	for char in badcharaters:
@@ -253,16 +317,35 @@ def PersistGame(username):
 	if db_user.username != username:
 		abort(403)
 	
+	version = db.session.get(SaveVersion, db_user.username)
+	if version is None:
+		version = SaveVersion(username=db_user.username, rev=0, device_hash="")
+
 	if request.method == 'GET':
 		if db_user.game is None:
 			return make_response("No game found!", 404)
-		return db_user.game
+		if request.headers.get("If-None-Match") == version.etag():
+			response = make_response("", 304)
+		else:
+			response = make_response(db_user.game, 200)
+		response.headers["ETag"] = version.etag()
+		return response
 
 	if request.method == 'PUT':
-		data = request.data
-		db_user.game = data
+		udid = request.headers.get("X-UDID", "")
+		device_hash = hashlib.md5(udid.encode('utf-8')).hexdigest() if udid else ""
+		if_match = request.headers.get("If-Match")
+		if db_user.game is not None and if_match is not None and if_match != version.etag() and device_hash != version.device_hash:
+			return make_response("Save changed on another device", 412)
+
+		db_user.game = request.data
+		version.rev += 1
+		version.device_hash = device_hash
+		db.session.merge(version)
 		db.session.commit()
-		return make_response("OK", 200)
+		response = make_response("OK", 200)
+		response.headers["ETag"] = version.etag()
+		return response
 
 @app.route("/persist/messages_received_ids")
 def PersistMessagesReceivedIDs():
@@ -275,18 +358,60 @@ def PersistMessagesGet(message):
 		return make_response("Message not found!", 404)
 	return send_from_directory(directory="", path=f"data/persist/messages/{message}.json", as_attachment=True, download_name=f"{message}.json")
 
-@app.route("/multiplayer/player/<string:username>")
-def MultiplayerPlayer(username):
-	db_user = Player.query.filter_by(username=username).first()
-
-	mpdata = {
-		"name": db_user.username,
+def MultiplayerInfo(db_user):
+	return {
+		"name": db_user.shown_name(),
 		"icon": db_user.icon,
 		"leader": db_user.leader,
 		"level": db_user.level,
 		"trophies": db_user.tournament_trophies
 	}
-	return jsonify(mpdata)
+
+#404 makes the game show its "enter your name" prompt, which then posts to new_player
+@app.route("/multiplayer/player/<string:username>")
+def MultiplayerPlayer(username):
+	db_user = Player.query.filter_by(username=username).first()
+	if db_user is None or not db_user.display_name:
+		return make_response(jsonify({"success": False}), 404)
+	return jsonify(MultiplayerInfo(db_user))
+
+DISPLAY_NAME_MAX = 20
+
+def DisplayNameProblem(name, player):
+	if len(name) < 3 or len(name) > DISPLAY_NAME_MAX:
+		return "length"
+	if InvalidUsername(name) or any(not c.isprintable() for c in name):
+		return "characters"
+	#Looks like someone else's account id
+	if name.lower() != player.username.lower() and Player.query.filter(func.lower(Player.username) == name.lower()).first() is not None:
+		return "taken"
+	taken = Player.query.filter(func.lower(Player.display_name) == name.lower(), Player.username != player.username).first()
+	if taken is not None:
+		return "taken"
+	return None
+
+#Sets the player's display name (first time in multiplayer) and their multiplayer deck
+@app.route("/multiplayer/new_player/", methods=['POST'])
+def MultiplayerNewPlayer():
+	data = parse_qs(request.get_data().decode('utf-8'))
+	data = {k: v[0] if len(v) == 1 else v for k, v in data.items()}
+
+	db_user = CurrentPlayer()
+	name = " ".join(str(data.get("name", "")).split())
+	problem = DisplayNameProblem(name, db_user)
+	if problem is not None:
+		Log("player", f"Rejected display name for {db_user.username} ({problem}): {name!r}")
+		#403 makes the game show its bad name warning
+		return make_response(jsonify({"success": False, "reason": problem}), 403)
+
+	db_user.display_name = name
+	for field in ("icon", "deck", "deck_rank", "landscapes", "leader", "leader_level", "level"):
+		if field in data:
+			setattr(db_user, field, str(data[field]))
+	db.session.commit()
+
+	Log("player", f"{db_user.username} set display name: {name}")
+	return jsonify({"success": True, "data": MultiplayerInfo(db_user)})
 
 Matches = deque()
 
@@ -381,7 +506,7 @@ def CreateMatch(Player1, Player2):
 	match = MatchData(
 		match_id=match_id,
 		owner=Player1,
-		name=Player2.username,
+		name=Player2.shown_name(),
 		icon=Player2.icon,
 		deck=Player2.deck,
 		landscapes=Player2.landscapes,
@@ -530,7 +655,7 @@ def MultiplayerActiveLeaderboard():
 			userdata.append({
 				"rank": 0,
 				"prev_rank": 0,
-				"player_name": user.username,
+				"player_name": user.shown_name(),
 				"icon": user.icon,
 				"leader": user.leader,
 				"leader_level": user.leader_level,
@@ -564,7 +689,8 @@ def MultiplayerActiveLeaderboardRank():
 		if int(user.tournament_trophies) > 0:
 			userdata.append({
 				"rank": 0,
-				"player_name": user.username,
+				"player_name": user.shown_name(),
+				"_username": user.username,
 				"trophies": user.tournament_trophies,
 			})
    
@@ -579,7 +705,7 @@ def MultiplayerActiveLeaderboardRank():
 	username = request.args.get('username')
 		
 	for i in range(len(userdata)):
-		if userdata[i]["player_name"] == username:
+		if userdata[i]["_username"] == username:
 			data = {
 				"success": True,
 				"data": {
@@ -601,7 +727,8 @@ def MultiplayerActiveLeaderboardGlobalRank():
 		if int(user.trophies) > 0:
 			userdata.append({
 				"rank": 0,
-				"player_name": user.username,
+				"player_name": user.shown_name(),
+				"_username": user.username,
 				"trophies": user.trophies,
 			})
    
@@ -616,7 +743,7 @@ def MultiplayerActiveLeaderboardGlobalRank():
 	username = request.args.get('username')
 		
 	for i in range(len(userdata)):
-		if userdata[i]["player_name"] == username:
+		if userdata[i]["_username"] == username:
 			data = {
 				"success": True,
 				"data": {
@@ -639,7 +766,7 @@ def MultiplayerActiveLeaderboardUser(username):
 			userdata.append({
 				"rank": 0,
 				"prev_rank": 0,
-				"player_name": user.username,
+				"player_name": user.shown_name(),
 				"icon": user.icon,
 				"leader": user.leader,
 				"leader_level": user.leader_level,
@@ -821,6 +948,12 @@ def AppSetup():
 
 		#Create database
 		db.create_all()
+		#create_all doesn't add columns to existing tables
+		columns = [c["name"] for c in db.inspect(db.engine).get_columns("player")]
+		if "display_name" not in columns:
+			with db.engine.begin() as conn:
+				conn.exec_driver_sql("ALTER TABLE player ADD COLUMN display_name VARCHAR(32)")
+			Log("server", "Added player.display_name column")
 		StartTournamentThread()
 
 		#Create and show admin login if it doesn't exist
