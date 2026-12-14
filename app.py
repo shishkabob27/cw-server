@@ -1,4 +1,5 @@
 import hashlib
+import secrets
 import json
 import random
 import shutil
@@ -47,7 +48,29 @@ app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///cardwars.db"
 db = SQLAlchemy(model_class=Base)
 db.init_app(app)
 
-badcharaters = ['/', '\\', ':', '*', '?', '"', '<', '>', '|', ";", "%", "^", "&", "(", ")", "{", "}", "[", "]"]
+#Lets the WebGL build, served from another origin, call the game API. Admin pages are left out.
+#Set CW_CORS_ORIGINS to a comma-separated list (e.g. "https://play.example.com") to allow only those origins.
+CORS_ORIGINS = os.environ.get("CW_CORS_ORIGINS", "*")
+
+@app.after_request
+def AddCorsHeaders(response):
+	origin = request.headers.get("Origin")
+	if origin is None or request.path.startswith("/admin"):
+		return response
+	if CORS_ORIGINS.strip() == "*":
+		response.headers["Access-Control-Allow-Origin"] = "*"
+	elif origin in [o.strip() for o in CORS_ORIGINS.split(",")]:
+		response.headers["Access-Control-Allow-Origin"] = origin
+		response.vary.add("Origin")
+	else:
+		return response
+	response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type, If-Match, If-None-Match, X-UDID, x-nick-description"
+	response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+	response.headers["Access-Control-Expose-Headers"] = "ETag, Date, WWW-Authenticate"
+	response.headers["Access-Control-Max-Age"] = "86400"
+	return response
+
+badcharaters = ['/','\\', ':', '*', '?', '"', '<', '>', '|', ";", "%", "^", "&", "(", ")", "{", "}", "[", "]"]
 
 @app.route("/persist/version.txt")
 def PersistVersion():
@@ -114,7 +137,6 @@ def AdminBackup():
 
 class Player(db.Model):
 	username = db.Column(db.String(80), primary_key=True, unique=True, nullable=False)
-	password = db.Column(db.String(80), nullable=False)
 	game = db.Column(db.String(8192), nullable=True)
 	icon = db.Column(db.String(128), nullable=False)
 	deck = db.Column(db.String(1024), nullable=True)
@@ -131,6 +153,7 @@ class Player(db.Model):
 	tournament_wins = db.Column(db.String(16), nullable=False, default="0")
 	tournament_losses = db.Column(db.String(16), nullable=False, default="0")
 	tournament_outcome = db.Column(db.String(1024), nullable=False, default="[]")
+	token_hash = db.Column(db.String(64), nullable=True, index=True)
  
 	def as_dict(self):
 		return {c.name: getattr(self, c.name) for c in self.__table__.columns}
@@ -144,55 +167,35 @@ def AccountPreAuth():
 	data ={}
 	return jsonify(data)
 
-@app.route("/account/exists")
-def AccountExists():
-	username = request.args.get("user")
-
-	if InvalidUsername(username):
-		return "false"
-
-	db_user = Player.query.filter_by(username=username).first()
- 
-	if db_user:
-		return "true"
-
-	return "false"
-
 def EncryptPassword(password):
 	return bcrypt.generate_password_hash(password).decode('utf-8')
 
-def DecryptPassword(hashed, password):
-	return bcrypt.check_password_hash(hashed, password)
+def HashToken(token):
+	return hashlib.sha256(token.encode('utf-8')).hexdigest()
 
-@app.route("/account/create")
-def AccountCreate():
-	username = request.args.get("user")
-	password = request.args.get("pass")
-	
-	if InvalidUsername(username):
-		msg = "Invalid Username!"
-		data = {
-			"success": False,
-			"message": msg
-		}
-		return jsonify(data)
+def IssueToken(player):
+	#Only the hash is stored; issuing a new token signs out other devices
+	token = secrets.token_urlsafe(32)
+	player.token_hash = HashToken(token)
+	db.session.commit()
+	return token
 
-	#check if username already exists
-	db_user = Player.query.filter_by(username=username).first()
- 
-	if db_user:
-		msg = "Account already exists!"
-		data = {
-			"success": False,
-			"message": msg
-		}
-		return jsonify(data)
+def CurrentPlayer():
+	"""Player for the request's 'Authorization: Bearer <token>' header, or aborts with 401."""
+	header = request.headers.get("Authorization", "")
+	if not header.startswith("Bearer "):
+		abort(401)
+	token = header[len("Bearer "):].strip()
+	if not token:
+		abort(401)
+	player = Player.query.filter_by(token_hash=HashToken(token)).first()
+	if player is None:
+		abort(401)
+	return player
 
-
-	#create account
-	new_user = Player(
+def NewPlayer(username):
+	return Player(
 		username = username,
-		password = EncryptPassword(password),
 		game = None,
 		icon = "CharacterIconAtlas",
 		deck = None,
@@ -210,62 +213,30 @@ def AccountCreate():
 		tournament_losses = "0",
 		tournament_outcome = "[]"
 	)
- 
-	db.session.add(new_user)
-	db.session.commit()
- 
-	data = {
-		"success": True,
-		"message": "Success!"
-	}
- 
-	Log("player", "Created account: " + username)
- 
-	return jsonify(data)
 
-
-@app.route("/account/auth")
-def AccountAuth():
-	
-	#check if username and password have any bad characters
-	username = request.args.get("user")
-	password = request.args.get("pass")
-
-	#check if username is valid
-	if InvalidUsername(username):
-		msg = "Invalid Username!"
-		data = {
-			"success": False,
-			"message": msg
-		}
-		return jsonify(data)
-
-	#check if account exists
-	db_user = Player.query.filter_by(username=username).first()
- 
-	if not db_user:
-		msg = "Account does not exist!"
-		data = {
-			"success": False,
-			"message": msg
-		}
-		return jsonify(data)
-	
-	#check if password is correct
-	if not DecryptPassword(db_user.password, password):
-		msg = "Incorrect Password!"
-		data = {
-			"success": False,
-			"message": msg
-		}
-		return jsonify(data)
+#Creates an anonymous account. The client keeps the token and sends it on every request.
+@app.route("/account/guest", methods=['POST'])
+def AccountGuest():
+	for _ in range(20):
+		username = f"Player{secrets.randbelow(10**8):08d}"
+		if Player.query.filter_by(username=username).first() is None:
+			break
 	else:
-		msg = "Success!"
-		data = {
-			"success": True,
-			"message": msg
-		}
-		return jsonify(data)
+		return make_response("Could not allocate a username", 503)
+
+	player = NewPlayer(username)
+	db.session.add(player)
+	db.session.commit()
+	token = IssueToken(player)
+
+	Log("player", "Created guest account: " + username)
+	return jsonify({"success": True, "username": username, "token": token})
+
+#Checks a stored token is still valid
+@app.route("/account/me", methods=['GET'])
+def AccountMe():
+	player = CurrentPlayer()
+	return jsonify({"success": True, "username": player.username})
 
 def InvalidUsername(username):
 	username = username.lower()
@@ -278,18 +249,17 @@ def InvalidUsername(username):
 
 @app.route("/persist/<username>/game", methods=['GET', 'PUT'])
 def PersistGame(username):
-	if InvalidUsername(username):
-		return make_response("Invalid Username!", 400)
+	db_user = CurrentPlayer()
+	if db_user.username != username:
+		abort(403)
 	
 	if request.method == 'GET':
-		db_user = Player.query.filter_by(username=username).first()
 		if db_user.game is None:
 			return make_response("No game found!", 404)
 		return db_user.game
 
 	if request.method == 'PUT':
 		data = request.data
-		db_user = Player.query.filter_by(username=username).first()
 		db_user.game = data
 		db.session.commit()
 		return make_response("OK", 200)
@@ -325,10 +295,7 @@ def MultiplayerUpdateDeck():
 	data = parse_qs(request.get_data().decode('utf-8'))
 	data = {k: v[0] if len(v) == 1 else v for k, v in data.items()}
  
-	if InvalidUsername(data["name"]):
-		return make_response("Invalid Username!", 400)
-  
-	db_user = Player.query.filter_by(username=data["name"]).first()
+	db_user = CurrentPlayer()
 	db_user.deck = data["deck"]
 	db_user.deck_rank = data["deck_rank"]
 	db_user.landscapes = data["landscapes"]
@@ -343,10 +310,7 @@ def MultiplayerUpdatePlayer():
 	data = parse_qs(request.get_data().decode('utf-8'))
 	data = {k: v[0] if len(v) == 1 else v for k, v in data.items()}
  
-	if InvalidUsername(data["name"]):
-		return make_response("Invalid Username!", 400)
-
-	db_user = Player.query.filter_by(username=data["name"]).first()
+	db_user = CurrentPlayer()
 	db_user.icon = data["icon"]
 	db_user.level = data["level"]
 	db.session.commit()
@@ -367,6 +331,7 @@ class MatchData(db.Model):
 	streak_bonus = db.Column(db.String(255))
 	deck_rank = db.Column(db.String(255))
 	expiration_date = db.Column(db.String(255))
+	owner = db.Column(db.String(80), nullable=True)
 
 	def as_dict(self):
 		return {c.name: getattr(self, c.name) for c in self.__table__.columns}
@@ -377,8 +342,7 @@ def MultiplayerMatchmakeFind():
 		data = parse_qs(request.get_data().decode('utf-8'))
 		data = {k: v[0] if len(v) == 1 else v for k, v in data.items()}
   
-		if InvalidUsername(data["name"]):
-			return make_response("Invalid Username!", 400)
+		data["name"] = CurrentPlayer().username
 
 		PlayerLevel = int(data["level"])
   
@@ -416,6 +380,7 @@ def CreateMatch(Player1, Player2):
  
 	match = MatchData(
 		match_id=match_id,
+		owner=Player1,
 		name=Player2.username,
 		icon=Player2.icon,
 		deck=Player2.deck,
@@ -443,8 +408,10 @@ def MultiplayerMatchmakeStart():
 		data = parse_qs(request.get_data().decode('utf-8'))
 		data = {k: v[0] if len(v) == 1 else v for k, v in data.items()}
 
+		data["name"] = CurrentPlayer().username
+
 		# find match
-		match = MatchData.query.filter_by(match_id=data["match_id"]).first()
+		match = MatchData.query.filter_by(match_id=data["match_id"], owner=data["name"]).first()
 
 		if match:
 			return match.deck
@@ -459,10 +426,12 @@ def MultiplayerMatchmakeComplete():
 		data = parse_qs(request.get_data().decode('utf-8'))
 		data = {k: v[0] if len(v) == 1 else v for k, v in data.items()}
   
-		match = MatchData.query.filter_by(match_id=data["match_id"]).first()
+		db_user = CurrentPlayer()
+		data["name"] = db_user.username
+
+		match = MatchData.query.filter_by(match_id=data["match_id"], owner=db_user.username).first()
 		if match:
 			#add trophies
-			db_user = Player.query.filter_by(username=data["name"]).first()
 			if data["loss"] == "True":
 				#Player lost
 				#add to wager lose to player trophies
@@ -512,13 +481,7 @@ def GetTorunamentData():
 #Send prizes
 @app.route("/multiplayer/tournament/player/", methods=['GET'])
 def MultiplayerTournamentPlayer():
-	#get username from url
-	username = request.args.get('username')
- 
-	db_user = Player.query.filter_by(username=username).first()
- 
-	if db_user is None:
-		return make_response("No player found!", 404)
+	db_user = CurrentPlayer()
 
 	data = {
 		"success": True,
@@ -530,14 +493,7 @@ def MultiplayerTournamentPlayer():
 #Player claims prizes
 @app.route("/multiplayer/tournament/complete/", methods=['POST'])
 def MultiplayerTournamentComplete():
-	#get username from post
-	data = parse_qs(request.get_data().decode('utf-8'))
-	data = {k: v[0] if len(v) == 1 else v for k, v in data.items()}
- 
-	db_user = Player.query.filter_by(username=data["username"]).first()
- 
-	if db_user is None:
-		return make_response("No player found!", 404)
+	db_user = CurrentPlayer()
 
 	#Clear player tournament data
 	db_user.tournament_outcome = "[]"
