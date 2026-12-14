@@ -666,9 +666,39 @@ def MultiplayerActiveLeaderboardUser(username):
 	return jsonify(data)
 
 def scheduled_task():
-    while True:
-        Update()
-        time.sleep(1)
+	while True:
+		try:
+			Update()
+		except Exception as e:
+			#never let one bad tick kill the thread
+			Log("tournament", f"Update failed: {e!r}")
+		time.sleep(1)
+
+_update_thread = None
+
+def StartTournamentThread():
+	global _update_thread
+	if args.debug and __name__ == '__main__' and os.environ.get("WERKZEUG_RUN_MAIN") != "true":
+		return
+	if _update_thread is not None and _update_thread.is_alive():
+		return
+
+	_update_thread = threading.Thread(target=scheduled_task, name="tournament-update", daemon=True)
+	_update_thread.start()
+
+def SaveTournamentData(tournament):
+	path = "data/persist/tournament/active.json"
+	tmp = path + ".tmp"
+	with open(tmp, "w") as f:
+		json.dump(tournament, f)
+	for attempt in range(10):
+		try:
+			os.replace(tmp, path)
+			return
+		except PermissionError:
+			#Windows: target briefly open by a reader
+			time.sleep(0.1)
+	os.replace(tmp, path)
 
 def Update():
 	with app.app_context():
@@ -730,9 +760,13 @@ def TournamentEnd():
 		user.tournament_wins = "0"
 		user.tournament_losses = "0"
 
-  
+	#one commit for every player, so a failure can't leave the tournament half-ended
+	try:
 		db.session.commit()
-  
+	except Exception:
+		db.session.rollback()
+		raise
+
 	Log("tournament", f"Tournament {tournament['tournament_id']} ended")
   
 	#Next tournament
@@ -742,8 +776,7 @@ def TournamentEnd():
 	tournament["end_date"] = datetime.fromtimestamp(end_date + 60 * 60 * 24 * 14).strftime("%Y-%m-%dT%H:%M:%S")
  
 	#save
-	with open("data/persist/tournament/active.json", "w") as f:
-		json.dump(tournament, f)
+	SaveTournamentData(tournament)
   
 def Log(category, message):
 	os.makedirs("data/persist/logs", exist_ok=True)
@@ -788,8 +821,7 @@ def AppSetup():
 
 		#Create database
 		db.create_all()
-		update_thread = threading.Thread(target=scheduled_task)
-		update_thread.start()
+		StartTournamentThread()
 
 		#Create and show admin login if it doesn't exist
 		admin_password = CreateDefaultAdmin()
