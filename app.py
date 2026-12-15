@@ -14,6 +14,7 @@ import os
 import argparse
 from urllib.parse import parse_qs
 from collections import deque
+from werkzeug.middleware.proxy_fix import ProxyFix
 from datetime import datetime, timedelta
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -35,7 +36,11 @@ def GetOrCreateSecret():
 
 app = Flask(__name__)
 app.secret_key = GetOrCreateSecret()
-app.config['MAX_CONTENT_LENGTH'] = 4000000000 # 4GB
+
+PROXY_COUNT = int(os.environ.get("CW_PROXY_COUNT", "1"))
+if PROXY_COUNT > 0:
+	app.wsgi_app = ProxyFix(app.wsgi_app, x_for=PROXY_COUNT, x_proto=PROXY_COUNT)
+app.config['MAX_CONTENT_LENGTH'] = 2 * 1024 * 1024 # 2MB
 app.config['SESSION_COOKIE_SECURE'] = os.environ.get("CW_INSECURE_COOKIES") != "1"
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = "Lax"
