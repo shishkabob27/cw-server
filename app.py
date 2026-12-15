@@ -13,7 +13,6 @@ from flask_bcrypt import Bcrypt
 import os
 import argparse
 from urllib.parse import parse_qs
-from collections import deque
 from contextlib import contextmanager
 from werkzeug.middleware.proxy_fix import ProxyFix
 from datetime import datetime, timedelta
@@ -137,7 +136,7 @@ def AdminPage():
 		if current_user.is_authenticated:
 			messages = Message.query.order_by(Message.id.desc()).all()
 			received_counts = dict(db.session.query(MessageReceipt.message_id, func.count()).group_by(MessageReceipt.message_id).all())
-			return render_template('admin.html', matches=Matches, version=PersistVersion(), tournament=GetTorunamentData(), messages=messages, received_counts=received_counts)
+			return render_template('admin.html', matches=MatchData.query.order_by(MatchData.expiration_date).all(), version=PersistVersion(), tournament=GetTorunamentData(), messages=messages, received_counts=received_counts)
 		else:
 			return render_template('login.html')
 	if request.method == 'POST':
@@ -511,7 +510,6 @@ def MultiplayerNewPlayer():
 	Log("player", f"{db_user.username} set display name: {name}")
 	return jsonify({"success": True, "data": MultiplayerInfo(db_user)})
 
-Matches = deque()
 
 @app.route("/multiplayer/update_deck/", methods=['POST'])
 def MultiplayerUpdateDeck():
@@ -623,7 +621,9 @@ def CreateMatch(Player1, Player2):
  
 	#get player streak
 	player1data = Player.query.filter_by(username=Player1).first()
- 
+
+	MatchData.query.filter_by(owner=Player1).delete()
+
 	match_id = f"{Player1}-{Player2.username}-{uuid.uuid4()}"
  
 	match = MatchData(
@@ -948,12 +948,30 @@ def TournamentLock():
 	finally:
 		f.close()
 
+MATCH_CLEANUP_SECONDS = 60
+_last_match_cleanup = 0
+
+#Deletes matches that expired without being completed
+def DeleteExpiredMatches():
+	global _last_match_cleanup
+	if time.time() - _last_match_cleanup < MATCH_CLEANUP_SECONDS:
+		return
+	_last_match_cleanup = time.time()
+	with app.app_context():
+		#expiration_date is "%Y-%m-%dT%H:%M:%S", which sorts the same as the time it holds
+		now = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+		deleted = MatchData.query.filter(MatchData.expiration_date < now).delete()
+		db.session.commit()
+		if deleted:
+			Log("matchmaking", f"Deleted {deleted} expired matches")
+
 def scheduled_task():
 	while True:
 		try:
 			with TournamentLock() as held:
 				if held:
 					Update()
+					DeleteExpiredMatches()
 		except Exception as e:
 			#never let one bad tick kill the thread
 			Log("tournament", f"Update failed: {e!r}")
