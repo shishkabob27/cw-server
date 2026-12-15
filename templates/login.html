@@ -28,6 +28,7 @@
 <body>
     <main class="form-signin">
         <form method="post">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <h1 class="h3 mb-3 fw-normal">Please sign in</h1>
             <div class="form-floating mb-3">
                 <input type="text" class="form-control" id="username" name="username" placeholder="Username" required autofocus>
