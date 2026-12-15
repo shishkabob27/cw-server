@@ -29,7 +29,7 @@ def GetOrCreateSecret():
 	secret = "data/persist/secret.txt"
 	if not os.path.exists(secret):
 		with open(secret, "w") as f:
-			f.write(str(uuid.uuid4()))
+			f.write(str(secrets.token_hex(32)))
 	return open(secret, "r").read()
 
 app = Flask(__name__)
@@ -92,7 +92,9 @@ def load_user(user_id):
 def AdminPage():
 	if request.method == 'GET':
 		if current_user.is_authenticated:
-			return render_template('admin.html', matches=Matches, version=PersistVersion(), tournament=GetTorunamentData())
+			messages = Message.query.order_by(Message.id.desc()).all()
+			received_counts = dict(db.session.query(MessageReceipt.message_id, func.count()).group_by(MessageReceipt.message_id).all())
+			return render_template('admin.html', matches=Matches, version=PersistVersion(), tournament=GetTorunamentData(), messages=messages, received_counts=received_counts)
 		else:
 			return render_template('login.html')
 	if request.method == 'POST':
@@ -105,6 +107,34 @@ def AdminPage():
 			return make_response("Invalid Username or Password!", 400)
 		login_user(db_user)
 		return redirect("/admin")
+
+@app.route("/admin/messages", methods=['POST'])
+@login_required
+def AdminCreateMessage():
+	text = request.form.get("text", "").strip()
+	if not text:
+		return make_response("Message text is required!", 400)
+	try:
+		gems = max(0, int(request.form.get("gems") or 0))
+		coins = max(0, int(request.form.get("coins") or 0))
+	except ValueError:
+		return make_response("Gems and coins must be whole numbers!", 400)
+	message = Message(text=text, gems=gems, coins=coins)
+	db.session.add(message)
+	db.session.commit()
+	Log("admin", f"Created message {message.id} ({gems} gems, {coins} coins)")
+	return redirect("/admin")
+
+@app.route("/admin/messages/<int:message_id>/delete", methods=['POST'])
+@login_required
+def AdminDeleteMessage(message_id):
+	message = db.session.get(Message, message_id)
+	if message is not None:
+		MessageReceipt.query.filter_by(message_id=message_id).delete()
+		db.session.delete(message)
+		db.session.commit()
+		Log("admin", f"Deleted message {message_id}")
+	return redirect("/admin")
 
 @app.route("/admin/logout")
 def AdminLogout():
@@ -347,16 +377,34 @@ def PersistGame(username):
 		response.headers["ETag"] = version.etag()
 		return response
 
+class Message(db.Model):
+	id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+	text = db.Column(db.String(1024), nullable=False)
+	gems = db.Column(db.Integer, nullable=False, default=0)
+	coins = db.Column(db.Integer, nullable=False, default=0)
+	created = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+class MessageReceipt(db.Model):
+	username = db.Column(db.String(80), primary_key=True)
+	message_id = db.Column(db.Integer, primary_key=True)
+
 @app.route("/persist/messages_received_ids")
 def PersistMessagesReceivedIDs():
-	return send_from_directory(directory="", path="data/persist/messages_received_ids.json", as_attachment=True, download_name="messages_received_ids.json")
-	
+	player = CurrentPlayer()
+	received = db.session.query(MessageReceipt.message_id).filter_by(username=player.username)
+	messages = Message.query.filter(Message.id.notin_(received)).order_by(Message.id).all()
+	return jsonify([str(m.id) for m in messages])
+
 @app.route("/persist/messages_get/<string:message>")
 def PersistMessagesGet(message):
-    #check if message exists
-	if not os.path.exists(f"data/persist/messages/{message}.json"):
-		return make_response("Message not found!", 404)
-	return send_from_directory(directory="", path=f"data/persist/messages/{message}.json", as_attachment=True, download_name=f"{message}.json")
+	player = CurrentPlayer()
+	db_message = db.session.get(Message, int(message)) if message.isdigit() else None
+	if db_message is None:
+		return jsonify({"message": "Message not found!"})
+	if db.session.get(MessageReceipt, (player.username, db_message.id)) is None:
+		db.session.add(MessageReceipt(username=player.username, message_id=db_message.id))
+		db.session.commit()
+	return jsonify({"message": db_message.text, "hard_currency": db_message.gems, "soft_currency": db_message.coins})
 
 def MultiplayerInfo(db_user):
 	return {
@@ -934,7 +982,6 @@ def AppSetup():
 		#create some needed folders
 		os.makedirs("data/persist/tournament", exist_ok=True)
 		os.makedirs("data/persist/logs", exist_ok=True)
-		os.makedirs("data/persist/messages", exist_ok=True)
 
 		#create default game files
 		if not os.path.exists("data/persist/version.txt"):
@@ -947,15 +994,9 @@ def AppSetup():
 				end_date = datetime.now() + timedelta(days=14)
 				json.dump({"tournament_id": 1, "end_date": end_date.strftime("%Y-%m-%dT%H:%M:%S")}, f)
 
-
 		#Create database
 		db.create_all()
-		#create_all doesn't add columns to existing tables
-		columns = [c["name"] for c in db.inspect(db.engine).get_columns("player")]
-		if "display_name" not in columns:
-			with db.engine.begin() as conn:
-				conn.exec_driver_sql("ALTER TABLE player ADD COLUMN display_name VARCHAR(32)")
-			Log("server", "Added player.display_name column")
+		
 		StartTournamentThread()
 
 		#Create and show admin login if it doesn't exist

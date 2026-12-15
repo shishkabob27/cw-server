@@ -77,6 +77,8 @@
             </div>
         </div>
 
+        <br>
+
         <div class="row">
             <div class="col-lg-6">
                 <h2>Current Tournament</h2>
@@ -86,6 +88,62 @@
             <div class="col-lg-6">
                 <h2>Current Versions</h2>
                 <p>Game Version: {{ version }}</p>
+            </div>
+        </div>
+
+        <br>
+
+        <div class="row mb-4">
+            <div class="col-lg-12">
+                <h2>Messages</h2>
+                <form method="post" action="/admin/messages" class="row g-2 mb-3">
+                    <div class="col-md-6">
+                        <textarea name="text" class="form-control" rows="2" maxlength="1024" placeholder="Message text" required></textarea>
+                    </div>
+                    <div class="col-md-2">
+                        <input type="number" name="gems" class="form-control" min="0" placeholder="Gems">
+                    </div>
+                    <div class="col-md-2">
+                        <input type="number" name="coins" class="form-control" min="0" placeholder="Coins">
+                    </div>
+                    <div class="col-md-2">
+                        <button type="submit" class="btn btn-primary w-100">Send message</button>
+                    </div>
+                </form>
+                <div class="table-responsive">
+                    <table class="table table-bordered">
+                        <thead>
+                            <tr>
+                                <th scope="col">ID</th>
+                                <th scope="col">Message</th>
+                                <th scope="col">Gems</th>
+                                <th scope="col">Coins</th>
+                                <th scope="col">Created (UTC)</th>
+                                <th scope="col">Received by</th>
+                                <th scope="col"></th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for message in messages %}
+                            <tr>
+                                <td>{{ message.id }}</td>
+                                <td style="white-space: pre-wrap;">{{ message.text }}</td>
+                                <td>{{ message.gems }}</td>
+                                <td>{{ message.coins }}</td>
+                                <td>{{ message.created.strftime("%Y-%m-%d %H:%M") }}</td>
+                                <td>{{ received_counts.get(message.id, 0) }}</td>
+                                <td>
+                                    <form method="post" action="/admin/messages/{{ message.id }}/delete" onsubmit="return confirm('Delete this message? Players who haven\'t received it yet won\'t get it.');">
+                                        <button type="submit" class="btn btn-sm btn-outline-danger">Delete</button>
+                                    </form>
+                                </td>
+                            </tr>
+                            {% else %}
+                            <tr><td colspan="7" class="text-muted">No messages yet.</td></tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
             </div>
         </div>
 
