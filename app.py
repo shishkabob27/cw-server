@@ -141,8 +141,8 @@ def AdminLogout():
 	logout_user()
 	return redirect("/")
 
-@login_required
 @app.route("/admin/backup")
+@login_required
 def AdminBackup():
     #get date and time
 	now = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
