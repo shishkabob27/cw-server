@@ -620,10 +620,12 @@ def MultiplayerTournamentPlayer():
 def MultiplayerTournamentComplete():
 	db_user = CurrentPlayer()
 
-	#Clear player tournament data
-	db_user.tournament_outcome = "[]"
+	#Remove only the claimed tournament's outcome
+	tournament_id = request.form.get("tournament_id", "")
+	outcomes = json.loads(db_user.tournament_outcome)
+	db_user.tournament_outcome = json.dumps([o for o in outcomes if str(o.get("tournament_id")) != tournament_id])
 	db.session.commit()
-	return make_response("OK", 200)
+	return jsonify({"success": True})
 
 @app.route("/multiplayer/tournament/expiration/", methods=['GET'])
 def MultiplayerTournamentExpiration():
