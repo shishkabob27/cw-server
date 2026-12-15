@@ -1012,7 +1012,8 @@ def TournamentEnd():
 		#append outcome to tournament_outcome
 		user.tournament_outcome = json.dumps(playeroutcome)
 
-		#reset tournament trophies, wins, losses
+	#reset tournament trophies, wins, losses
+	for user in db_users:
 		user.tournament_trophies = "0"
 		user.tournament_wins = "0"
 		user.tournament_losses = "0"
