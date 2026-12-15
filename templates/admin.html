@@ -97,6 +97,7 @@
             <div class="col-lg-12">
                 <h2>Messages</h2>
                 <form method="post" action="/admin/messages" class="row g-2 mb-3">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                     <div class="col-md-6">
                         <textarea name="text" class="form-control" rows="2" maxlength="1024" placeholder="Message text" required></textarea>
                     </div>
@@ -134,6 +135,7 @@
                                 <td>{{ received_counts.get(message.id, 0) }}</td>
                                 <td>
                                     <form method="post" action="/admin/messages/{{ message.id }}/delete" onsubmit="return confirm('Delete this message? Players who haven\'t received it yet won\'t get it.');">
+                                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                         <button type="submit" class="btn btn-sm btn-outline-danger">Delete</button>
                                     </form>
                                 </td>
@@ -147,9 +149,10 @@
             </div>
         </div>
 
-        <div>
-            <a href="/admin/backup" class="btn btn-primary">Backup</a>
-        </div>
+        <form method="post" action="/admin/backup">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="btn btn-primary">Backup</button>
+        </form>
 
     </div>
 

@@ -3,10 +3,11 @@ import secrets
 import json
 import random
 import shutil
+import sqlite3
 import threading
 import time
 import uuid
-from flask import Flask, render_template, make_response, jsonify, request, redirect, url_for, abort, send_from_directory
+from flask import Flask, render_template, make_response, jsonify, request, redirect, url_for, abort, send_from_directory, session
 from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
 from flask_bcrypt import Bcrypt
 import os
@@ -35,6 +36,9 @@ def GetOrCreateSecret():
 app = Flask(__name__)
 app.secret_key = GetOrCreateSecret()
 app.config['MAX_CONTENT_LENGTH'] = 4000000000 # 4GB
+app.config['SESSION_COOKIE_SECURE'] = os.environ.get("CW_INSECURE_COOKIES") != "1"
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = "Lax"
 
 bcrypt = Bcrypt(app)
 
@@ -88,6 +92,39 @@ class Admin(UserMixin, db.Model):
 def load_user(user_id):
     return Admin.query.get(user_id)
  
+def CsrfToken():
+	if "csrf" not in session:
+		session["csrf"] = secrets.token_hex(32)
+	return session["csrf"]
+app.jinja_env.globals["csrf_token"] = CsrfToken
+
+@app.before_request
+def CheckAdminCsrf():
+	if request.method == "POST" and request.path.startswith("/admin"):
+		sent = request.form.get("csrf_token", "")
+		if "csrf" not in session or not secrets.compare_digest(sent, session["csrf"]):
+			abort(400, "Invalid or missing CSRF token. Reload the page and try again.")
+
+LOGIN_MAX_FAILURES = 5
+LOGIN_WINDOW = timedelta(minutes=15)
+login_failures = {}
+login_failures_lock = threading.Lock()
+
+def LoginBlocked(ip):
+	cutoff = datetime.now() - LOGIN_WINDOW
+	with login_failures_lock:
+		attempts = [t for t in login_failures.get(ip, []) if t > cutoff]
+		if attempts:
+			login_failures[ip] = attempts
+		else:
+			login_failures.pop(ip, None)
+		return len(attempts) >= LOGIN_MAX_FAILURES
+
+def RecordLoginFailure(ip):
+	with login_failures_lock:
+		login_failures.setdefault(ip, []).append(datetime.now())
+	Log("admin", f"Failed login from {ip}")
+
 @app.route("/admin", methods=['GET', 'POST'])
 def AdminPage():
 	if request.method == 'GET':
@@ -98,13 +135,16 @@ def AdminPage():
 		else:
 			return render_template('login.html')
 	if request.method == 'POST':
-		username = request.form['username']
-		password = request.form['password']
+		ip = request.remote_addr
+		if LoginBlocked(ip):
+			return make_response("Too many failed logins. Try again later.", 429)
+		username = request.form.get('username', '')
+		password = request.form.get('password', '')
 		db_user = Admin.query.filter_by(username=username).first()
-		if db_user is None:
+		if db_user is None or not bcrypt.check_password_hash(db_user.password, password):
+			RecordLoginFailure(ip)
 			return make_response("Invalid Username or Password!", 400)
-		if not bcrypt.check_password_hash(db_user.password, password):
-			return make_response("Invalid Username or Password!", 400)
+		session.clear()
 		login_user(db_user)
 		return redirect("/admin")
 
@@ -141,16 +181,20 @@ def AdminLogout():
 	logout_user()
 	return redirect("/")
 
-@app.route("/admin/backup")
+@app.route("/admin/backup", methods=['POST'])
 @login_required
 def AdminBackup():
     #get date and time
 	now = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-	print(now)
 	os.makedirs("backup/" + now, exist_ok=True)
- 
-	#copy database
-	shutil.copy("instance/cardwars.db", f"backup/{now}/cardwars.db")
+
+	src = sqlite3.connect(os.path.join(app.instance_path, "cardwars.db"))
+	dst = sqlite3.connect(f"backup/{now}/cardwars.db")
+	try:
+		src.backup(dst)
+	finally:
+		dst.close()
+		src.close()
  
 	#copy persist folder
 	shutil.copytree("data/persist", f"backup/{now}/persist")
