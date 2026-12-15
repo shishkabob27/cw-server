@@ -14,6 +14,7 @@ import os
 import argparse
 from urllib.parse import parse_qs
 from collections import deque
+from contextlib import contextmanager
 from werkzeug.middleware.proxy_fix import ProxyFix
 from datetime import datetime, timedelta
 from flask_sqlalchemy import SQLAlchemy
@@ -891,10 +892,40 @@ def MultiplayerActiveLeaderboardUser(username):
 	}
 	return jsonify(data)
 
+TOURNAMENT_LOCK = "data/persist/tournament/update.lock"
+
+@contextmanager
+def TournamentLock():
+	f = open(TOURNAMENT_LOCK, "a+")
+	try:
+		try:
+			if os.name == "nt":
+				import msvcrt
+				f.seek(0)
+				msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+			else:
+				import fcntl
+				fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+		except OSError:
+			yield False #another worker has it
+			return
+		try:
+			yield True
+		finally:
+			if os.name == "nt":
+				f.seek(0)
+				msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+			else:
+				fcntl.flock(f, fcntl.LOCK_UN)
+	finally:
+		f.close()
+
 def scheduled_task():
 	while True:
 		try:
-			Update()
+			with TournamentLock() as held:
+				if held:
+					Update()
 		except Exception as e:
 			#never let one bad tick kill the thread
 			Log("tournament", f"Update failed: {e!r}")
