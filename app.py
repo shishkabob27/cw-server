@@ -590,11 +590,36 @@ def MultiplayerMatchmakeFind():
 		#we couldnt find a match
 		return make_response("Couldn't find a match!", 404)
 		
+MATCH_MINUTES = 30 #how long a found match stays open
+MIN_MATCH_SECONDS = 60 #no real game ends faster than this
+MAX_TROPHY_MATCHES_PER_HOUR = 20
+
+#One row per match that paid out trophies, for the hourly limit
+class TrophyAward(db.Model):
+	id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+	username = db.Column(db.String(80), nullable=False, index=True)
+	awarded = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+#Why this match shouldn't pay out trophies, or None if it should
+def TrophyLimitReason(db_user, match):
+	expires = datetime.strptime(match.expiration_date, "%Y-%m-%dT%H:%M:%S")
+	started = expires - timedelta(minutes=MATCH_MINUTES)
+	now = datetime.now()
+	if now > expires:
+		return "match expired"
+	if now < started + timedelta(seconds=MIN_MATCH_SECONDS):
+		return "match finished too fast"
+	hour_ago = datetime.utcnow() - timedelta(hours=1)
+	TrophyAward.query.filter(TrophyAward.username == db_user.username, TrophyAward.awarded < hour_ago).delete()
+	if TrophyAward.query.filter(TrophyAward.username == db_user.username).count() >= MAX_TROPHY_MATCHES_PER_HOUR:
+		return "hourly limit reached"
+	return None
+
 def CreateMatch(Player1, Player2):
 	#get timestamp
 	#example:2023-11-30T15:30:00
-	
-	expdate = (datetime.now()+timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%S")
+
+	expdate = (datetime.now()+timedelta(minutes=MATCH_MINUTES)).strftime("%Y-%m-%dT%H:%M:%S")
  
 	#get player streak
 	player1data = Player.query.filter_by(username=Player1).first()
@@ -652,10 +677,17 @@ def MultiplayerMatchmakeComplete():
 		db_user = CurrentPlayer()
 		data["name"] = db_user.username
 
-		match = MatchData.query.filter_by(match_id=data["match_id"], owner=db_user.username).first()
-		if match:
+		match = MatchData.query.filter_by(match_id=data.get("match_id"), owner=db_user.username).first()
+		if match and MatchData.query.filter_by(match_id=match.match_id).delete() == 1:
+			limited = TrophyLimitReason(db_user, match)
+			if limited is not None:
+				db.session.commit()
+				Log("matchmaking", f"No trophies for {db_user.username} ({limited})")
+				return jsonify({"data": {"trophies": str(db_user.tournament_trophies)}})
+			db.session.add(TrophyAward(username=db_user.username))
+
 			#add trophies
-			if data["loss"] == "True":
+			if data.get("loss") == "True":
 				#Player lost
 				#add to wager lose to player trophies
 				db_user.trophies = str(int(db_user.trophies) + int(match.wager_lose))
@@ -677,10 +709,6 @@ def MultiplayerMatchmakeComplete():
 	
 				db_user.wins = str(int(db_user.wins) + 1)
 				db_user.tournament_wins = str(int(db_user.tournament_wins) + 1)
-			db.session.commit()
-	
-			#remove match
-			db.session.delete(match)
 			db.session.commit()
 
 			print(f"Match Completed: {data['match_id']}")
