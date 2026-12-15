@@ -943,7 +943,7 @@ def AppSetup():
 			with open("data/persist/tournament/active.json", "w") as f:
 				#get current date and add 14 days
 				end_date = datetime.now() + timedelta(days=14)
-				json.dump({"tournament_id": 0, "end_date": end_date.strftime("%Y-%m-%dT%H:%M:%S")}, f)
+				json.dump({"tournament_id": 1, "end_date": end_date.strftime("%Y-%m-%dT%H:%M:%S")}, f)
 
 
 		#Create database
